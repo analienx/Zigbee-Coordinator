@@ -17,6 +17,8 @@ const SUPPORTED = new Map([['10.10.0', 'legacy'], ['11.3.0', 'transport']]);
 
 function loadRuntime(app = '/app') {
     const z2m = require(join(app, 'package.json')).version;
+    if (typeof z2m !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(z2m))
+        throw new Error('F2_Z2M_VERSION_API_UNAVAILABLE');
     const root = join(app, 'node_modules', 'zigbee-herdsman');
     const version = require(join(root, 'package.json')).version;
     const mode = SUPPORTED.get(version);
@@ -63,6 +65,7 @@ function transportFor(adapter, runtime, realpath) {
 // Suppress only the matched F2 response, which herdsman cannot decode itself.
 function requestF2(owner, runtime, nonce, timeout = RESPONSE_MS) {
     const {znp, transport} = owner;
+    if (!Buffer.isBuffer(nonce) || nonce.length !== 8) return Promise.reject(new Error('F2_NONCE_INVALID'));
     return new Promise((resolve, reject) => {
         let settled = false, detach = () => {}, timer;
         const finish = (error, data) => {
@@ -115,14 +118,15 @@ function requestF2(owner, runtime, nonce, timeout = RESPONSE_MS) {
                     if (own) Object.defineProperty(znp, 'onFrame', own);
                     else delete znp.onFrame;
                 };
-                Object.defineProperty(znp, 'onFrame', {value: hook, configurable: true, writable: true});
+                try { Object.defineProperty(znp, 'onFrame', {value: hook, configurable: true, writable: true}); }
+                catch { throw new Error('F2_HOOK_API_UNAVAILABLE'); }
             }
             timer = setTimeout(() => finish(new Error('F2_REPLY_TIMEOUT')), timeout);
             const frame = new runtime.Frame(1, 1, 0xf2, nonce);
             if (runtime.mode === 'legacy') znp.unpiWriter.writeFrame(frame);
             else transport.write(frame.toBuffer()); // false = backpressure, not rejection
         } catch (error) {
-            finish(error.message === 'F2_OWNER_NOT_READY' ? error : new Error('F2_WRITE_OR_HOOK_FAILED'));
+            finish(['F2_OWNER_NOT_READY', 'F2_HOOK_API_UNAVAILABLE'].includes(error.message) ? error : new Error('F2_WRITE_FAILED'));
         }
     });
 }
@@ -140,10 +144,13 @@ function runBounded(queue, fn, waitMs = WAIT_MS) {
         Promise.resolve().then(() => queue.run(async () => {
             if (expired) return;
             clearTimeout(timer);
-            try { resolve(await fn()); } catch (error) { reject(error); }
-        })).catch(error => {
+            return fn();
+        })).then(value => {
             clearTimeout(timer);
-            reject(error);
+            if (!expired) resolve(value);
+        }, error => {
+            clearTimeout(timer);
+            if (!expired) reject(error);
         });
     });
 }
@@ -193,7 +200,7 @@ function decode(data, nonce, epochKey) {
 
 // Never write arbitrary exception text (potentially containing network secrets).
 function errorCode(error) {
-    return /^F2_[A-Z0-9_]{1,60}$/.test(error?.message ?? '') ? error.message :
+    return /^(?:F2_|P7U_F2_WRITER_HOLD_)[A-Z0-9_]{1,60}$/.test(error?.message ?? '') ? error.message :
         'F2_' + (error instanceof TypeError ? 'TYPE_ERROR' : 'INFRASTRUCTURE_ERROR');
 }
 
@@ -218,12 +225,12 @@ class P7uF2Collect {
         const worker = new Worker(WRITER, {workerData: {schema: 'p7u-f2-worker-v2', root: ROOT}});
         this.worker = worker;
         worker.on('message', message => {
-            if (this.worker !== worker || this.stopping) return;
+            if (this.worker !== worker) return;
             if (message.type === 'ready') {
-                this.schedule(process.uptime() < 120 ? 75_000 : 1000);
+                if (!this.stopping) this.schedule(process.uptime() < 120 ? 75_000 : 1000);
             } else if (message.type === 'committed' && message.id === this.pendingId) {
-                clearTimeout(this.ack);
-                this.pendingId = undefined;
+                this.settleAck();
+                if (this.stopping) return;
                 const nextSlot = (PHASE_MS - Date.now() % PERIOD_MS + PERIOD_MS) % PERIOD_MS || PERIOD_MS;
                 // Retry a skipped/transient failed observation, never replay a
                 // request immediately and never skip a normal phase boundary.
@@ -232,25 +239,46 @@ class P7uF2Collect {
                     message.receipt.sequence + '; next ' + new Date(Date.now() + delay).toISOString());
                 this.schedule(delay);
             } else if (message.type === 'fatal') {
+                this.settleAck();
                 this.disable('writer fatal: ' + errorCode(new Error(message.reason)));
             }
         });
-        worker.on('error', () => this.disable('writer error'));
+        worker.on('error', () => {
+            if (this.worker !== worker) return;
+            this.settleAck();
+            this.disable('writer error');
+        });
         worker.on('exit', () => {
-            if (this.worker === worker && !this.stopping) this.disable('writer exited');
+            if (this.worker !== worker) return;
+            this.settleAck();
+            if (!this.stopping) this.disable('writer exited');
         });
     }
 
-    async stop() {
+    settleAck() {
+        clearTimeout(this.ack);
+        this.pendingId = undefined;
+        const resolve = this.ackResolve;
+        this.ackResolve = undefined;
+        this.pendingAck = undefined;
+        if (resolve) resolve();
+    }
+
+    stop() {
+        if (this.stopPromise) return this.stopPromise;
         this.stopping = true;
         clearTimeout(this.timer);
-        clearTimeout(this.ack);
-        // Never allow an old queued sample to send after extension removal.
-        // An already-sent request retains the mutex until response/timeout.
-        if (this.inFlight) await this.inFlight.catch(() => {});
-        const worker = this.worker;
-        this.worker = undefined;
-        if (worker) await worker.terminate();
+        this.stopPromise = (async () => {
+            // An admitted request keeps the mutex until response/timeout.
+            // A queued request cannot send after stop. Allow a pending durable
+            // append to ACK before terminating its worker.
+            if (this.inFlight) await this.inFlight.catch(() => {});
+            if (this.pendingAck) await this.pendingAck;
+            const worker = this.worker;
+            this.worker = undefined;
+            if (worker) await worker.terminate();
+        })();
+        return this.stopPromise;
     }
 
     disable(reason) {
@@ -298,6 +326,7 @@ class P7uF2Collect {
                 return {kind: 'VALID', submissionState: 'RECEIVED', ...native};
             } catch (error) {
                 const reason = errorCode(error);
+                if (reason.endsWith('_API_UNAVAILABLE')) throw error;
                 return {kind: 'FAILED', reason, failureClass: reason,
                     submissionState: 'SENT_OR_UNCERTAIN', timingQuality: 'HOST_TIMING_UNCERTAIN'};
             }
@@ -329,9 +358,14 @@ class P7uF2Collect {
             ...sample,
         };
         this.pendingId = ++this.id;
-        this.ack = setTimeout(() => this.disable('journal ACK timed out'), 15_000);
+        this.pendingAck = new Promise(resolve => { this.ackResolve = resolve; });
+        this.ack = setTimeout(() => {
+            this.settleAck();
+            this.disable('journal ACK timed out');
+        }, 15_000);
         this.ack.unref();
-        this.worker.postMessage({type: 'append', id: this.pendingId, record});
+        try { this.worker.postMessage({type: 'append', id: this.pendingId, record}); }
+        catch (error) { this.settleAck(); throw error; }
     }
 }
 module.exports = P7uF2Collect;
