@@ -46,7 +46,7 @@ function transportFor(adapter, runtime, realpath) {
             typeof znp.unpiParser?.on !== 'function' || typeof znp.unpiParser?.off !== 'function' ||
             typeof znp.unpiWriter?.writeFrame !== 'function')
             throw new Error('F2_LEGACY_API_UNAVAILABLE');
-        return {znp, ready: () => znp.isInitialized() && !adapter.closing &&
+        return {znp, ready: () => adapter.znp === znp && znp.isInitialized() && !adapter.closing &&
             isExpectedPort(znp.path, realpath)};
     }
     const t = znp.transport;
@@ -55,7 +55,8 @@ function transportFor(adapter, runtime, realpath) {
         typeof runtime.Frame.fromBuffer !== 'function' ||
         typeof runtime.Frame.prototype.toBuffer !== 'function')
         throw new Error('F2_TRANSPORT_API_UNAVAILABLE');
-    return {znp, transport: t, ready: () => t.isOpen && t.isSerial &&
+    return {znp, transport: t, ready: () => adapter.znp === znp && adapter.transport === t &&
+        znp.transport === t && t.isOpen && t.isSerial &&
         !t.isOpening && !t.isClosing && isExpectedPort(t.options?.path, realpath)};
 }
 
@@ -155,6 +156,66 @@ function runBounded(queue, fn, waitMs = WAIT_MS) {
     });
 }
 
+// Optional telemetry must not repeatedly hold a sick coordinator's production
+// mutex. A lost reply permits a fresh nonce only after cooldown AND a matched
+// ordinary SRSP. Observe the existing Waitress result only during cooldown;
+// no extra traffic, no payload retention, no modification to its return value.
+class F2RetryGate {
+    constructor() { this.failures = 0; this.hard = false; this.detach = () => {}; }
+    bind(znp) {
+        if (znp && znp !== this.znp) {
+            this.clear();
+            this.znp = znp;
+        }
+    }
+    clear() {
+        this.detach();
+        this.detach = () => {};
+        this.failures = 0;
+        this.hard = false;
+        this.progress = false;
+        this.notBefore = 0;
+    }
+    reason(now = Date.now()) {
+        if (this.hard) return 'F2_PROBE_QUARANTINED';
+        if (this.failures && (!this.progress || now < this.notBefore))
+            return 'F2_WAIT_FOR_MATCHED_SRSP';
+        return null;
+    }
+    failed(code, now = Date.now()) {
+        this.detach();
+        if (code !== 'F2_REPLY_TIMEOUT' || ++this.failures >= 3) {
+            this.hard = true;
+            return;
+        }
+        this.progress = false;
+        this.notBefore = now + 60_000;
+        const waitress = this.znp?.waitress;
+        if (typeof waitress?.resolve !== 'function') { this.hard = true; return; }
+        const original = waitress.resolve;
+        const own = Object.getOwnPropertyDescriptor(waitress, 'resolve');
+        const gate = this;
+        const hook = function(object) {
+            const matched = original.call(this, object);
+            if (matched === true && object?.type === 3 && [1, 4, 5, 7].includes(object.subsystem) &&
+                object.command?.ID !== 0xf2 && object.command?.ID !== 0xf1) {
+                gate.progress = true;
+                gate.detach();
+            }
+            return matched;
+        };
+        this.detach = () => {
+            if (waitress.resolve !== hook) return;
+            try {
+                if (own) Object.defineProperty(waitress, 'resolve', own);
+                else delete waitress.resolve;
+            } catch { gate.hard = true; }
+        };
+        try { Object.defineProperty(waitress, 'resolve', {value: hook, configurable: true, writable: true}); }
+        catch { this.hard = true; }
+    }
+}
+
 const LIFECYCLE_FIELDS = [
     'allProduced', 'allEnqueued', 'allAllocFailed', 'allSendFailed', 'allNpiReceived',
     'allFramedQueued', 'allFramingFailed', 'allTlSubmitted', 'allTlRejected', 'afDataProduced',
@@ -213,6 +274,7 @@ class P7uF2Collect {
         this.owner = randomUUID();
         this.epochKey = randomBytes(32);
         this.id = 0;
+        this.retryGate = new F2RetryGate();
     }
 
     start() {
@@ -232,9 +294,11 @@ class P7uF2Collect {
                 this.settleAck();
                 if (this.stopping) return;
                 const nextSlot = (PHASE_MS - Date.now() % PERIOD_MS + PERIOD_MS) % PERIOD_MS || PERIOD_MS;
-                // Retry a skipped/transient failed observation, never replay a
-                // request immediately and never skip a normal phase boundary.
-                const delay = this.lastOutcome === 'VALID' ? nextSlot : Math.min(120_000, nextSlot);
+                // Only pre-wire transient skips get a faster retry. Sent or
+                // uncertain failures remain on the normal phase cadence.
+                const fastRetry = this.lastOutcome === 'SKIPPED' &&
+                    !['F2_PROBE_QUARANTINED', 'F2_WAIT_FOR_MATCHED_SRSP'].includes(this.lastReason);
+                const delay = fastRetry ? Math.min(120_000, nextSlot) : nextSlot;
                 this.logger.info('p7u_f2_collect: ' + this.lastOutcome + ', committed #' +
                     message.receipt.sequence + '; next ' + new Date(Date.now() + delay).toISOString());
                 this.schedule(delay);
@@ -273,6 +337,7 @@ class P7uF2Collect {
             // A queued request cannot send after stop. Allow a pending durable
             // append to ACK before terminating its worker.
             if (this.inFlight) await this.inFlight.catch(() => {});
+            this.retryGate.clear();
             if (this.pendingAck) await this.pendingAck;
             const worker = this.worker;
             this.worker = undefined;
@@ -301,6 +366,8 @@ class P7uF2Collect {
     admission(adapter, owner) {
         if (this.stopping || !this.worker || !owner?.ready() ||
             adapter.interpanLock || owner.znp.queue.count > 0) return 'ZNP_NOT_READY_OR_BUSY';
+        const gateReason = this.retryGate.reason();
+        if (gateReason) return gateReason;
         for (const device of this.zigbee.devicesIterator()) {
             if (this.state.get(device).update?.state === 'updating') return 'OTA_ACTIVE';
         }
@@ -310,6 +377,7 @@ class P7uF2Collect {
     async observe(started) {
         const adapter = this.zigbee.zhController?.adapter;
         const owner = transportFor(adapter, this.runtime);
+        if (owner) this.retryGate.bind(owner.znp);
         const reason = this.admission(adapter, owner);
         if (reason) return {kind: 'SKIPPED', reason};
         return runBounded(owner.znp.queue, async () => {
@@ -323,10 +391,13 @@ class P7uF2Collect {
                 if (native.radioEpochTag !== null && this.lastSequence?.tag === native.radioEpochTag &&
                     native.sequence <= this.lastSequence.number) throw new Error('F2_SEQUENCE_NOT_ADVANCING');
                 this.lastSequence = {tag: native.radioEpochTag, number: native.sequence};
+                this.retryGate.clear();
                 return {kind: 'VALID', submissionState: 'RECEIVED', ...native};
             } catch (error) {
                 const reason = errorCode(error);
                 if (reason.endsWith('_API_UNAVAILABLE')) throw error;
+                if (reason === 'F2_OWNER_NOT_READY') return {kind: 'SKIPPED', reason};
+                if (!this.stopping) this.retryGate.failed(reason);
                 return {kind: 'FAILED', reason, failureClass: reason,
                     submissionState: 'SENT_OR_UNCERTAIN', timingQuality: 'HOST_TIMING_UNCERTAIN'};
             }
@@ -348,6 +419,7 @@ class P7uF2Collect {
         if (!this.worker || this.stopping) return;
         if (sample.kind === 'SKIPPED') Object.assign(sample, {submissionState: 'NONE', timingQuality: 'NOT_PROBED'});
         this.lastOutcome = sample.kind;
+        this.lastReason = sample.reason;
         const record = {
             schema: 'p7u-b4-native-sample-v1', utc: Date.now(),
             monotonicReceiveNs: process.hrtime.bigint().toString(),
@@ -369,4 +441,4 @@ class P7uF2Collect {
     }
 }
 module.exports = P7uF2Collect;
-module.exports._test = {loadRuntime, transportFor, requestF2, runBounded, decode, isExpectedPort, errorCode, PORT};
+module.exports._test = {loadRuntime, transportFor, requestF2, runBounded, decode, isExpectedPort, errorCode, F2RetryGate, PORT};
