@@ -6,7 +6,7 @@ const {join} = require('node:path');
 const {randomUUID} = require('node:crypto');
 const {setTimeout: delay} = require('node:timers/promises');
 const Collector = require('./p7u_f2_collect.js');
-const {loadRuntime, transportFor, requestF2, runBounded, decode, isExpectedPort, errorCode, PORT} = Collector._test;
+const {loadRuntime, transportFor, requestF2, runBounded, decode, isExpectedPort, errorCode, F2RetryGate, PORT} = Collector._test;
 const {sameRecord} = require('../host/r4-b4/p7u_diagnostic_worker.cjs');
 
 const app = process.env.P7U_TEST_APP;
@@ -252,4 +252,51 @@ test('transient observation error is journaled as SKIPPED, contract mismatch fai
     collector.observe = async () => { throw new Error('F2_TRANSPORT_API_UNAVAILABLE'); };
     await assert.rejects(collector.sample(), /F2_TRANSPORT_API_UNAVAILABLE/);
     await collector.stop();
+});
+
+test('retry requires a matched ordinary SRSP and cooldown; three losses quarantine', async () => {
+    const f = fixture();
+    const gate = new F2RetryGate();
+    gate.bind(f.znp);
+    const original = f.znp.waitress.resolve;
+    gate.failed('F2_REPLY_TIMEOUT', 1000);
+    assert.equal(gate.reason(61_000), 'F2_WAIT_FOR_MATCHED_SRSP');
+    f.feed(ping()); // real valid frame, but not matched to an outstanding waiter
+    assert.equal(gate.reason(61_001), 'F2_WAIT_FOR_MATCHED_SRSP');
+    f.setWrite(frame => {
+        assert.equal(frame.commandID, 1);
+        f.feed(ping());
+    });
+    await f.znp.request(1, 'ping', {capabilities: 1});
+    assert.equal(gate.reason(60_999), 'F2_WAIT_FOR_MATCHED_SRSP');
+    assert.equal(gate.reason(61_000), null);
+    assert.equal(f.znp.waitress.resolve, original);
+    assert.equal(Object.hasOwn(f.znp.waitress, 'resolve'), false);
+
+    gate.failed('F2_REPLY_TIMEOUT', 61_000);
+    await f.znp.request(1, 'ping', {capabilities: 1});
+    assert.equal(gate.reason(121_000), null);
+    gate.failed('F2_REPLY_TIMEOUT', 121_000);
+    assert.equal(gate.reason(999_999), 'F2_PROBE_QUARANTINED');
+    assert.equal(f.znp.waitress.resolve, original);
+
+    // Rebinding the same owner cannot reopen a quarantined probe.
+    gate.bind(f.znp);
+    assert.equal(gate.reason(999_999), 'F2_PROBE_QUARANTINED');
+    gate.bind(fixture().znp);
+    assert.equal(gate.reason(), null);
+    gate.clear();
+});
+
+test('invalid diagnostic body quarantines immediately; stop detaches progress witness', async () => {
+    const f = fixture();
+    const gate = new F2RetryGate();
+    gate.bind(f.znp);
+    gate.failed('F2_REPLY_FORMAT', 1000);
+    assert.equal(gate.reason(999_999), 'F2_PROBE_QUARANTINED');
+    gate.clear();
+    gate.failed('F2_REPLY_TIMEOUT', 1000);
+    assert.equal(Object.hasOwn(f.znp.waitress, 'resolve'), true);
+    gate.clear();
+    assert.equal(Object.hasOwn(f.znp.waitress, 'resolve'), false);
 });
