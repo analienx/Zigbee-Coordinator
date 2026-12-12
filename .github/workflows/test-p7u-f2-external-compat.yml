@@ -1,0 +1,43 @@
+name: P7U external F2 compatibility (NO LIVE ACTION)
+on:
+  pull_request:
+    paths:
+      - 'tools/p7u_f2_collect.js'
+      - 'tools/test_p7u_f2_collect.cjs'
+      - 'host/r4-b4/p7u_diagnostic_worker.cjs'
+      - '.github/workflows/test-p7u-f2-external-compat.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact-herdsman:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - herdsman: '10.10.0'
+            z2m: '2.14.2'
+          - herdsman: '11.3.0'
+            z2m: '2.14.4'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install exact dependency fixture
+        env:
+          Z2M: ${{ matrix.z2m }}
+          HERDSMAN: ${{ matrix.herdsman }}
+        run: |
+          APP="$RUNNER_TEMP/p7u-app"
+          mkdir -p "$APP"
+          printf '{"name":"p7u-compat-fixture","version":"%s","private":true}\n' "$Z2M" > "$APP/package.json"
+          npm install --prefix "$APP" --no-audit --no-fund --save-exact "zigbee-herdsman@$HERDSMAN"
+          echo "P7U_TEST_APP=$APP" >> "$GITHUB_ENV"
+      - name: Syntax and actual dependency compatibility
+        run: |
+          node --check tools/p7u_f2_collect.js
+          node --test tools/test_p7u_f2_collect.cjs
